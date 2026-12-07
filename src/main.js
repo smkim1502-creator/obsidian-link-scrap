@@ -74,11 +74,14 @@ views:
 
 // 입력창·명령에서 "내용을 보고 폴더 고르기"를 뜻하는 값
 const AUTO_FOLDER = "__auto__";
+// 버튼이 달린 알림은 누를 시간을 주려고 이보다 빨리 닫지 않는다
+const NOTICE_BUTTON_MS = 12000;
 
 const DEFAULT_SETTINGS = {
   rootFolder: "스크랩",
   lastFolder: "스크랩",
-  openAfter: true,
+  // 스크랩 뒤 노트를 바로 열지 않는다. 알림의 [노트 열기]·[폴더에서 보기] 버튼으로 그때그때 간다 (1.16.0)
+  openAfter: false,
   autoFolder: true,
   autoTags: true,
   // 관련 노트 링크는 기본으로 달지 않는다 (사용자가 옵시디언을 정리할 때 한꺼번에 한다)
@@ -94,7 +97,8 @@ const DEFAULT_SETTINGS = {
   // 외국어 제목 노트에 한국어 제목을 별칭으로 단다
   koreanAlias: true,
   // 저장된 설정의 판. 2: 관련 노트 링크를 한 번 끄고, 번역·요약 기본값을 없앴다 (1.3.1)
-  settingsVersion: 2,
+  // 3: 스크랩 뒤 노트 열기를 한 번 끈다 (1.16.0, 알림 버튼으로 대신)
+  settingsVersion: 3,
   // 탭 보내기: 켜 둔 이유마다 이 폴더의 노트 하나에 한 줄씩 쌓는다 (1.5.0)
   tabFolder: "수집함",
   reasons: DEFAULT_REASONS,
@@ -240,10 +244,19 @@ export default class LinkScrapPlugin extends Plugin {
     // 이유 목록은 사용자가 고치므로 기본값을 그대로 쓰지 않고 복사한다
     this.settings.reasons = copyReasons(Array.isArray(saved?.reasons) ? saved.reasons : DEFAULT_REASONS);
     // 1.3.1: 관련 노트 링크는 기본으로 끄고(전에 저장된 '켬'도 한 번 끈다), 번역·요약 기본값은 없앤다
+    let migrated = false;
     if (saved && !(saved.settingsVersion >= 2)) {
       this.settings.autoLinks = false;
       for (const k of ["defaultTranslate", "defaultSummary", "engine"]) delete this.settings[k];
-      this.settings.settingsVersion = 2;
+      migrated = true;
+    }
+    // 1.16.0: 스크랩 뒤 노트를 바로 열지 않고 알림 버튼으로 연다 (전에 저장된 '켬'도 한 번 끈다)
+    if (saved && !(saved.settingsVersion >= 3)) {
+      this.settings.openAfter = false;
+      migrated = true;
+    }
+    if (migrated) {
+      this.settings.settingsVersion = DEFAULT_SETTINGS.settingsVersion;
       await this.saveData(this.settings);
     }
 
@@ -512,7 +525,7 @@ export default class LinkScrapPlugin extends Plugin {
     } finally {
       this.pendingBusy = false;
     }
-    if (done) new Notice(`Claude 확인 완료: ${done}개 — 고친 내용은 명령 'Claude 확인 기록 열기'에서 봅니다`, 8000);
+    if (done) this.notify(`Claude 확인 완료: ${done}개 — 고친 내용은 확인 기록에서 봅니다`, 8000, [{ label: "확인 기록 열기", run: () => this.openLog() }]);
   }
 
   async finishActive() {
@@ -884,6 +897,50 @@ export default class LinkScrapPlugin extends Plugin {
     return r;
   }
 
+  // ---------- 알림 버튼 ----------
+
+  /**
+   * 버튼이 달린 알림. 누르면 그 일을 하고 알림을 닫는다. 누르지 않으면 아무 데도 가지 않는다
+   * @param {string} text
+   * @param {number} timeout  버튼이 있으면 NOTICE_BUTTON_MS보다 짧게 하지 않는다
+   * @param {({label:string, run:()=>any}|false|null)[]} actions
+   */
+  notify(text, timeout, actions = []) {
+    actions = actions.filter(Boolean);
+    const n = new Notice(text, actions.length ? Math.max(timeout, NOTICE_BUTTON_MS) : timeout);
+    const box = n.messageEl || n.noticeEl;
+    if (!actions.length || !box) return n;
+    const row = box.createDiv();
+    row.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;";
+    for (const a of actions) {
+      const b = row.createEl("button", { text: a.label });
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        n.hide();
+        Promise.resolve()
+          .then(a.run)
+          .catch((err) => console.error("[link-scrap] 알림 버튼", a.label, err));
+      });
+    }
+    return n;
+  }
+
+  /** 스크랩 노트 알림의 버튼: 노트 열기(이미 열었으면 뺌)·폴더에서 보기 */
+  noteActions(file, { open = true } = {}) {
+    return [
+      open && { label: "노트 열기", run: () => this.app.workspace.getLeaf(false).openFile(file) },
+      { label: "폴더에서 보기", run: () => this.revealInExplorer(file) },
+    ];
+  }
+
+  /** 파일 탐색기에서 그 노트가 있는 자리를 보여 준다 (휴대폰은 왼쪽 서랍이 열린다). 탐색기가 꺼져 있으면 노트를 연다 */
+  async revealInExplorer(file) {
+    const leaf = this.app.workspace.getLeavesOfType("file-explorer")[0];
+    if (!leaf) return this.app.workspace.getLeaf(false).openFile(file);
+    await this.app.workspace.revealLeaf(leaf);
+    leaf.view?.revealInFolder?.(file);
+  }
+
   /**
    * @param {{translate:boolean, summary:boolean}} mode  번역(한국어로) · 요약
    */
@@ -894,7 +951,7 @@ export default class LinkScrapPlugin extends Plugin {
     const open = opts.open ?? this.settings.openAfter;
     const existing = this.findExisting(url);
     if (existing) {
-      new Notice(`이미 스크랩한 글입니다: ${existing.basename}`);
+      this.notify(`이미 스크랩한 글입니다: ${existing.basename}`, 6000, this.noteActions(existing, { open: !open }));
       if (open) this.app.workspace.getLeaf(false).openFile(existing);
       return existing;
     }
@@ -907,7 +964,7 @@ export default class LinkScrapPlugin extends Plugin {
         const again = this.findExisting(r.url);
         if (again) {
           notice.hide();
-          new Notice(`이미 스크랩한 글입니다: ${again.basename}`);
+          this.notify(`이미 스크랩한 글입니다: ${again.basename}`, 6000, this.noteActions(again, { open: !open }));
           if (open) this.app.workspace.getLeaf(false).openFile(again);
           return again;
         }
@@ -1011,7 +1068,7 @@ export default class LinkScrapPlugin extends Plugin {
         links.length && `관련 노트 ${links.length}개`,
       ].filter(Boolean).join(" · ");
       const head = r.fallback ? `본문을 찾지 못해 미리보기만 저장했습니다: ${name}` : `스크랩 완료: ${name}`;
-      new Notice([head, extra, ...remarks].filter(Boolean).join("\n"), remarks.length ? 10000 : 6000);
+      this.notify([head, extra, ...remarks].filter(Boolean).join("\n"), remarks.length ? 15000 : 6000, this.noteActions(file, { open: !open }));
       if (open) await this.app.workspace.getLeaf(false).openFile(file);
       return file;
     } catch (e) {
@@ -1040,7 +1097,7 @@ export default class LinkScrapPlugin extends Plugin {
     const existing = this.app.vault.getAbstractFileByPath(path);
     const before = existing instanceof TFile ? await this.app.vault.read(existing) : "";
     if (addTabLine(before, reason.name, "", cleanUrl(url)) === null) {
-      new Notice(`이미 「${reason.name}」에 있는 링크입니다. 탭을 닫아도 됩니다`);
+      this.notify(`이미 「${reason.name}」에 있는 링크입니다. 탭을 닫아도 됩니다`, 5000, [this.reasonAction(reason, existing)]);
       return existing;
     }
 
@@ -1086,13 +1143,20 @@ export default class LinkScrapPlugin extends Plugin {
       await this.ensureFolder(path.slice(0, path.lastIndexOf("/")));
       file = await this.app.vault.create(path, addTabLine("", reason.name, line, link));
     }
-    new Notice(
+    // 본문도 저장한 경우 스크랩 노트 버튼은 스크랩 완료 알림에 따로 있다
+    this.notify(
       [added ? `「${reason.name}」에 넣었습니다. 탭을 닫아도 됩니다` : `이미 「${reason.name}」에 있는 링크입니다. 탭을 닫아도 됩니다`, remark]
         .filter(Boolean)
         .join("\n"),
-      remark ? 10000 : 5000
+      remark ? 15000 : 5000,
+      [this.reasonAction(reason, file)]
     );
     return file;
+  }
+
+  /** 탭 보내기 알림의 버튼: 그 이유 노트(수집함)를 연다 */
+  reasonAction(reason, file) {
+    return file instanceof TFile && { label: `「${reason.name}」 열기`, run: () => this.app.workspace.getLeaf(false).openFile(file) };
   }
 
   // 창에서 바로 새 이유를 만든다. 같은 이름이 있으면 그것을 쓴다
@@ -1275,7 +1339,8 @@ class LinkScrapSettingTab extends PluginSettingTab {
       .setDesc("이 폴더와 하위 폴더가 입력창의 폴더 목록에 나옵니다.")
       .addText((t) => t.setValue(s.rootFolder).onChange((v) => ((s.rootFolder = v.trim() || "스크랩"), save())));
     new Setting(containerEl)
-      .setName("스크랩 후 노트 열기")
+      .setName("스크랩 후 노트 바로 열기")
+      .setDesc("끄면 바로 열지 않고, 스크랩 완료 알림의 [노트 열기]·[폴더에서 보기] 버튼으로 그때그때 갑니다.")
       .addToggle((t) => t.setValue(s.openAfter).onChange((v) => ((s.openAfter = v), save())));
 
     new Setting(containerEl).setName("자동 분류·태그·관련 노트").setHeading();

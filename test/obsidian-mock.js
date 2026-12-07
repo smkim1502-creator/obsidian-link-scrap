@@ -27,14 +27,26 @@ export const parseFrontMatterAliases = (fm) => {
   return a ? (Array.isArray(a) ? a : [a]).map(String) : null;
 };
 
+// 알림 상자 자체도 모아 둔다 (버튼을 눌러 보려고). 상자는 아래 el()로 만든다
+export const noticeBoxes = (globalThis.__noticeBoxes ??= []);
+// 파일 탐색기에서 보여 준 노트
+export const revealed = (globalThis.__revealed ??= []);
+
 export class Notice {
-  constructor(msg) {
+  constructor(msg, timeout) {
     notices.push(msg);
+    this.timeout = timeout;
+    this.hidden = false;
+    this.messageEl = el();
+    this.messageEl.textContent = msg;
+    noticeBoxes.push(this);
   }
   setMessage() {
     return this;
   }
-  hide() {}
+  hide() {
+    this.hidden = true;
+  }
 }
 
 export class TAbstractFile {}
@@ -144,6 +156,8 @@ export function makeApp(vault, opened = []) {
     workspace: {
       layoutReady: true,
       getLeaf: () => ({ openFile: async (f) => opened.push(f.path) }),
+      getLeavesOfType: (t) => (t === "file-explorer" ? [{ view: { revealInFolder: (f) => revealed.push(f.path) } }] : []),
+      revealLeaf: async () => {},
       onLayoutReady: () => {},
       getActiveFile: () => null,
     },

@@ -39,10 +39,14 @@ const migrate = async (data) => {
 };
 const old = await migrate({ autoLinks: true, maxRelated: 5, defaultTranslate: true, defaultSummary: false, engine: "claude" });
 assert.equal(old.settings.autoLinks, false);
-assert.equal(old.written.settingsVersion, 2);
+assert.equal(old.written.settingsVersion, 3);
 assert.ok(!("defaultTranslate" in old.written) && !("engine" in old.written) && old.written.maxRelated === 5);
-const kept = await migrate({ autoLinks: true, settingsVersion: 2 }); // 정리 뒤에 다시 켠 것은 그대로
-assert.ok(kept.settings.autoLinks === true && kept.written === null);
+const kept = await migrate({ autoLinks: true, openAfter: true, settingsVersion: 3 }); // 정리 뒤에 다시 켠 것은 그대로
+assert.ok(kept.settings.autoLinks === true && kept.settings.openAfter === true && kept.written === null);
+// 1.16.0: 스크랩 뒤 노트 열기는 한 번 끈다 (알림 버튼으로 대신). 다른 설정은 그대로
+const v2 = await migrate({ autoLinks: true, openAfter: true, settingsVersion: 2 });
+assert.ok(v2.settings.openAfter === false && v2.settings.autoLinks === true && v2.written.settingsVersion === 3);
+assert.equal(plugin.settings.openAfter, false, "새로 깔면 바로 열지 않음");
 console.log("0 설정 정리 OK");
 
 // 1) 기본 스크랩 + 태그 + 폴더
@@ -52,11 +56,35 @@ assert.equal(f1.path, "스크랩/AI/AI로 인한 고용 종말이 (아마도) �
 assert.match(f1.data, /^---\nurl: https:\/\/news\.hada\.io\/topic\?id=29185\ntags:\n  - AI\n  - 경제\/고용\n---\n# AI로 인한/);
 console.log("1 기본 스크랩 OK:", f1.path);
 
+// 1-1) 완료 알림 버튼: 저절로 열지 않고, [노트 열기]를 누르면 그 노트로, [폴더에서 보기]는 파일 탐색기에서 그 자리를
+const noticeButtons = (n) => [...n.messageEl.querySelectorAll("button")];
+const click = (b) => b.dispatchEvent(new b.ownerDocument.defaultView.MouseEvent("click", { bubbles: true }));
+const done1 = mock.noticeBoxes.at(-1);
+assert.match(done1.messageEl.textContent, /^스크랩 완료: /);
+assert.deepEqual(noticeButtons(done1).map((b) => b.textContent), ["노트 열기", "폴더에서 보기"]);
+assert.ok(done1.timeout >= 12000, "버튼이 있으면 누를 시간을 준다");
+assert.ok(!opened.includes(f1.path), "누르기 전에는 열지 않음");
+click(noticeButtons(done1)[0]);
+await new Promise((r) => setTimeout(r, 10));
+assert.equal(opened.at(-1), f1.path);
+assert.ok(done1.hidden, "누르면 알림을 닫음");
+click(noticeButtons(done1)[1]);
+await new Promise((r) => setTimeout(r, 10));
+assert.equal(mock.revealed.at(-1), f1.path);
+console.log("1-1 완료 알림 버튼 OK");
+
 // 2) 같은 링크(추적 파라미터만 다름)는 새로 만들지 않는다
 const before = vault.files.size;
 const f2 = await plugin.scrap("https://news.hada.io/topic?id=29185&utm_source=x", "스크랩", []);
 assert.equal(f2, f1);
 assert.equal(vault.files.size, before);
+assert.deepEqual(noticeButtons(mock.noticeBoxes.at(-1)).map((b) => b.textContent), ["노트 열기", "폴더에서 보기"]);
+// 바로 열기를 켜 두면 [노트 열기]는 빼고 [폴더에서 보기]만
+plugin.settings.openAfter = true;
+await plugin.scrap("https://news.hada.io/topic?id=29185", "스크랩", []);
+assert.deepEqual(noticeButtons(mock.noticeBoxes.at(-1)).map((b) => b.textContent), ["폴더에서 보기"]);
+assert.equal(opened.at(-1), f1.path);
+plugin.settings.openAfter = false;
 console.log("2 중복 감지 OK:", mock.notices.at(-1));
 
 // 2-1) 창 그리기: 입력창과 빠른 고르기 창 모두 저장 형태 버튼 네 개, 누르면 그 형태로. 입력창에서 Enter로는 저장하지 않는다
@@ -102,10 +130,18 @@ assert.ok(todo, "이유 노트가 생겨야 함");
 // 설명이 첫 줄, 둘째 줄(들여쓰기)에 스크랩 날짜와 링크
 assert.match(todo.data, /^# 해 보고 싶은 것\n\n- \[ \] 나중에 써 보고 싶어서\n\t- \d{4}-\d\d-\d\d 스크랩 · \[구글 검색: 클로드 컴퓨터 유즈\]\(https:\/\/www\.google\.com\/search\?q=[^)]+\)\n$/);
 assert.match(mock.notices.at(-1), /「해 보고 싶은 것」에 넣었습니다/);
+// 알림의 [「해 보고 싶은 것」 열기]를 누르면 그 수집함 노트로
+const tabNotice = mock.noticeBoxes.at(-1);
+assert.deepEqual(noticeButtons(tabNotice).map((b) => b.textContent), ["「해 보고 싶은 것」 열기"]);
+assert.ok(opened.at(-1) !== todo.path, "누르기 전에는 열지 않음");
+click(noticeButtons(tabNotice)[0]);
+await new Promise((r) => setTimeout(r, 10));
+assert.equal(opened.at(-1), todo.path);
 // 같은 링크는 한 번만
 await plugin.sendTab(search, reasonOf("해 보고 싶은 것"));
 assert.equal(todo.data.split("\n").filter((l) => l.startsWith("- [ ]")).length, 1);
 assert.match(mock.notices.at(-1), /이미 「해 보고 싶은 것」에 있는 링크/);
+assert.deepEqual(noticeButtons(mock.noticeBoxes.at(-1)).map((b) => b.textContent), ["「해 보고 싶은 것」 열기"]);
 // 링크만: 페이지 제목을 가져와 적는다
 await plugin.sendTab("https://www.nintendo.co.jp/jobs/keyword/181.html", reasonOf("만들고 싶은 것"));
 const make = vault.getAbstractFileByPath("수집함/만들고 싶은 것.md");
@@ -390,14 +426,14 @@ console.log("14 동기화 알림 OK:", mock.notices.at(-1));
   assert.deepEqual(a.calls, ["off link-scrap", "manifests", "on link-scrap"]);
   // 버전이 바뀌어 불리면 알린다. 같은 버전이면 다시 적지도 알리지도 않는다
   const n = mock.notices.length;
-  const b = await make(true, { settingsVersion: 2, loadedVersion: "1.6.0" });
+  const b = await make(true, { settingsVersion: 3, loadedVersion: "1.6.0" });
   assert.equal(mock.notices.at(-1), "링크 스크랩 1.6.0 → 1.6.1 업데이트");
   assert.equal(b.savedData.at(-1).loadedVersion, "1.6.1");
-  const c = await make(true, { settingsVersion: 2, loadedVersion: "1.6.1" });
+  const c = await make(true, { settingsVersion: 3, loadedVersion: "1.6.1" });
   assert.equal(c.savedData.length, 0);
   assert.equal(mock.notices.length, n + 1);
   // 휴대폰: 파일을 보지 않는다
-  const d = await make(false, { settingsVersion: 2 });
+  const d = await make(false, { settingsVersion: 3 });
   assert.equal(d.p.fileWatch, undefined);
   assert.deepEqual(d.stats, []);
   assert.equal(d.savedData.length, 0);
